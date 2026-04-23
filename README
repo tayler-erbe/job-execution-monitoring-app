@@ -1,0 +1,177 @@
+# Job Execution Monitor
+
+## Purpose
+
+The Job Execution Monitor is a centralized health-checking and alerting system
+for scheduled data workflows running on the Linux analytics server.
+
+It inspects structured log outputs (Parquet files) produced by individual
+pipelines and detects:
+
+- Script-level failures
+- Upstream dependency failures
+- Silent pipelines (no successful run within expected window)
+- Cascading failures (UPSTREAM_FAILED stages shown in alert context)
+
+When issues are detected, the monitor generates and sends alert emails with
+detailed diagnostics including error type, error message, traceback preview,
+run ID, and timestamp.
+
+---
+
+## Architecture Overview
+
+```
+terbe/pipelines/
+├── pipeline_demo/
+│   └── logs/
+│       └── pipeline_log.parquet
+│
+└── job_execution_monitor/
+    ├── main.py
+    ├── config.py
+    ├── utils/
+    │   ├── log_reader.py
+    │   ├── alert_rules.py
+    │   ├── time_windows.py
+    │   └── emailer.py
+    ├── notebooks/
+    │   └── log_reader_sanity_check.ipynb
+    └── README.md
+
+Admin-pipeline/pipelines/
+└── Current_Proposal_Pipeline/
+    └── logs/
+        └── pipeline_log.parquet   ← watched via EXTRA_LOG_FILES in config.py
+```
+
+Pipelines that live outside the standard `terbe/pipelines/` tree are monitored
+by adding their log file paths explicitly to `EXTRA_LOG_FILES` in `config.py`.
+
+---
+
+## Monitored Pipelines
+
+| Pipeline | Log Location | Stages Monitored |
+|---|---|---|
+| `pipeline_demo` | `terbe/pipelines/pipeline_demo/logs/` | ingest, chunk, features |
+| `proposal_processing` | `Admin-pipeline/pipelines/Current_Proposal_Pipeline/logs/` | ingestion, nlp, db_write, awards_ingestion |
+
+To add a new pipeline, either place its log under `terbe/pipelines/<name>/logs/`
+(picked up automatically) or add the explicit path to `EXTRA_LOG_FILES` in
+`config.py`.
+
+---
+
+## Logging Contract (Required)
+
+All monitored pipelines must write logs using the standard schema defined in
+`utils/pipeline_logger.py` (in the pipeline's own `utils/` folder).
+
+Required columns:
+
+| Column | Description |
+|---|---|
+| `workflow_name` | Unique pipeline name (e.g. `proposal_processing`) |
+| `run_id` | UUID for the execution run — shared across all stages |
+| `script_name` | Stage name (e.g. `ingestion`, `nlp`) or `PIPELINE` sentinel |
+| `script_order` | Integer execution order (1, 2, 3…) |
+| `status` | `SUCCESS`, `FAILED`, `UPSTREAM_FAILED`, `PIPELINE_START`, `PIPELINE_END` |
+| `is_success` | Boolean |
+| `event_time` | UTC-aware timestamp used for alert window checks |
+| `start_time` | When the stage started |
+| `end_time` | When the stage ended |
+| `duration_seconds` | Stage runtime |
+| `error_type` | Python exception class name |
+| `error_message` | Human-readable error message |
+| `traceback` | Full traceback string |
+
+All `event_time` values must be UTC-aware. The monitor normalizes timestamps
+on load but pipelines should write UTC-aware datetimes directly.
+
+---
+
+## Monitoring Logic
+
+### Failure Detection (`alert_rules.py`)
+
+| Severity | Condition |
+|---|---|
+| `CRITICAL` | `FAILED` or `LOG_READ_FAILED` within last 24 hours |
+| `WARNING` | `FAILED` within last 7 days |
+| `INFO` | `FAILED` older than 7 days, or `UPSTREAM_FAILED` |
+
+Only `CRITICAL` alerts trigger an email. `WARNING` and `INFO` rows are
+included in the email body for context when a CRITICAL alert fires.
+
+### Silent Pipeline Detection (`time_windows.py`)
+
+A pipeline is considered silent if its most recent `PIPELINE_END` row is
+older than `SILENT_THRESHOLD_HOURS` (default: 24 hours) or if it has never
+produced a `PIPELINE_END` row at all.
+
+Keying off `PIPELINE_END` (not `PIPELINE_START`) means a pipeline that
+started but crashed without completing also triggers a silent alert.
+
+---
+
+## Alert Email
+
+The email is sent when either a CRITICAL failure or a silent pipeline is detected.
+
+Subject format: `🚨 Pipeline Alert: N CRITICAL failure(s), N silent pipeline(s)`
+
+Body includes:
+- Timestamp of the check
+- Per-failure: pipeline name, stage, error type, error message, traceback preview, run ID
+- Per-silent pipeline: last successful run time and hours since
+- Log file paths for manual inspection
+
+Email recipients and sender are configured in `config.py`.
+
+---
+
+## Configuration (`config.py`)
+
+```python
+FROM_EMAIL             = "job_execution_monitoring_app@uillinois.edu"
+TO_EMAIL               = "terbe@illinois.edu"
+PIPELINES_DIR          = "/var/advanalytics/datashare/terbe/pipelines"
+EXTRA_LOG_FILES        = [
+    "/var/advanalytics/datashare/Admin-pipeline/pipelines/Current_Proposal_Pipeline/logs/pipeline_log.parquet",
+]
+SILENT_THRESHOLD_HOURS = 24
+```
+
+---
+
+## Environment Requirements
+
+- Python environment: `tayler_env`
+- Required packages: `pandas`, `pyarrow`, `fastparquet`
+- Sendmail available at `/usr/sbin/sendmail`
+
+---
+
+## How to Run
+
+```bash
+source ~/tayler_env/bin/activate
+cd /var/advanalytics/datashare/terbe/pipelines/job_execution_monitor
+python main.py
+```
+
+This script is intended to be run on a schedule via cron. Recommended frequency
+is every 30–60 minutes so failures within the last 24 hours are caught promptly.
+
+Example crontab entry (runs every 30 minutes):
+```
+*/30 * * * * source /home/biapyanalytics/tayler_env/bin/activate && cd /var/advanalytics/datashare/terbe/pipelines/job_execution_monitor && python main.py >> logs/cron.log 2>&1
+```
+
+---
+
+## Manual Inspection
+
+Use `notebooks/log_reader_sanity_check.ipynb` to inspect raw log contents,
+browse recent runs, and verify the monitor is reading all expected pipelines.
